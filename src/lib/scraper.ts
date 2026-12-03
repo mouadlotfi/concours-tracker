@@ -296,8 +296,12 @@ export async function listWadifaItems(): Promise<WadifaListItem[]> {
     try {
       html = await fetchHtml(u.toString());
     } catch (error) {
-      // The budget guard throws once subrequests are spent; stop paging instead of losing the scrape.
-      console.warn(`[wadifa] list page ${page} fetch failed, stopping pagination:`, error instanceof Error ? error.message : error);
+      const message = error instanceof Error ? error.message : String(error);
+      // A dead first page means the whole run is broken: fail loudly so the cron
+      // keeps the stored listings instead of merging an empty scrape as success.
+      // Later pages may fail harmlessly; the budget guard lands here once spent.
+      if (page === 1) throw new Error(`wadifa list page 1 fetch failed: ${message}`);
+      console.warn(`[wadifa] list page ${page} fetch failed, stopping pagination:`, message);
       break;
     }
     const $ = cheerio.load(html);
@@ -422,9 +426,124 @@ export function isOpenDeadline(iso: string | null): boolean {
 
 
 
+/** Enrich one listing from its detail page (and its official document when asked). */
+async function enrichFromDetail(item: MatchedConcours, env: Env, withSourceContext: boolean): Promise<void> {
+  const detail = await fetchWadifaDetail(item.wadifaUrl);
+  item.sourceUrl = detail.sourceUrl;
+  item.details = { ...item.details, ...detail.details };
+  if (detail.title) item.title = detail.title;
+  if (detail.depositDeadlineIso && !item.depositDeadlineIso) item.depositDeadlineIso = detail.depositDeadlineIso;
+  if (detail.concoursDateIso && !item.concoursDateIso) item.concoursDateIso = detail.concoursDateIso;
+
+  // Source/PDF context is only consumed by the AI filter; skip those fetches when it is disabled.
+  if (!detail.sourceUrl || !env.OPENROUTER_API_KEY || !withSourceContext) return;
+  try {
+    const sourceContext = await fetchSourceContext(detail.sourceUrl);
+    item.classificationContext = sourceContext.text;
+    item.classificationDocumentUrl = sourceContext.officialDocumentUrl;
+    item.classificationDocumentDataUrl = sourceContext.officialDocumentDataUrl;
+  } catch (error) {
+    console.warn(`[wadifa] source context fetch failed for ${detail.sourceUrl}:`, error instanceof Error ? error.message : error);
+  }
+}
+
+function applyRuleDecision(item: MatchedConcours, decision: Exclude<RuleDecision, { kind: 'ambiguous' }>): void {
+  item.aiRelevant = decision.kind === 'accept';
+  item.aiReason = decision.reason;
+  item.classificationSource = 'rules';
+  item.classificationModel = undefined;
+  item.classifiedAt = new Date().toISOString();
+  console.log(JSON.stringify({
+    event: 'classification-decision',
+    id: item.id,
+    relevant: item.aiRelevant,
+    source: 'rules',
+    evidence: decision.kind === 'accept' ? decision.evidence : '',
+    classifierVersion: CLASSIFIER_VERSION,
+  }));
+}
+
+/**
+ * Each invocation is capped at ~2s CPU and 50 subrequests, so the detail+AI work
+ * is drained a few listings at a time by the hourly cron. Ambiguous listings win
+ * the budget because they may turn out to be relevant; relevant rows just need
+ * their detail page filled in for the UI.
+ */
+const ENRICH_PER_RUN = 4;
+
+export async function advanceStoredConcours(
+  env: Env,
+  stored: MatchedConcours[],
+  limit = ENRICH_PER_RUN
+): Promise<MatchedConcours[]> {
+  const ambiguous = stored.filter((it) => it.aiRelevant === undefined && isOpenDeadline(it.depositDeadlineIso));
+  // Card-only rows lack the detail page's date table; once enriched they leave this list.
+  const missingDetail = stored.filter(
+    (it) => it.aiRelevant === true
+      && !it.details['Date limite de dépôt des candidatures']
+      && !it.details['Date du concours']
+      && isOpenDeadline(it.depositDeadlineIso)
+  );
+  const candidates = [...ambiguous, ...missingDetail];
+  if (!candidates.length) return [];
+
+  resetSubrequestBudget();
+  const t = timer();
+  const touched: MatchedConcours[] = [];
+  const stillAmbiguous: MatchedConcours[] = [];
+  let contextFetches = 0;
+  let attempts = 0;
+  // A dead detail page must not eat a slot every tick, so keep going past failures.
+  const maxAttempts = limit + 2;
+
+  for (const item of candidates) {
+    if (touched.length >= limit || attempts >= maxAttempts) break;
+    attempts++;
+    // Only pending listings are sent to the model, so only they need the source
+    // context/PDF (up to 3MB each); cap it so a tick cannot blow the CPU budget.
+    const withContext = item.aiRelevant === undefined && contextFetches < 2;
+    if (withContext) contextFetches++;
+    try {
+      await enrichFromDetail(item, env, withContext);
+    } catch (error) {
+      console.warn(`[wadifa] detail fetch failed for ${item.wadifaUrl}:`, error instanceof Error ? error.message : error);
+      continue;
+    }
+    touched.push(item);
+
+    // Already-classified rows only need their detail page, never a new verdict.
+    if (item.aiRelevant !== undefined) continue;
+    const decision = classifyByRules(item);
+    if (decision.kind === 'ambiguous') {
+      stillAmbiguous.push(item);
+    } else {
+      applyRuleDecision(item, decision);
+    }
+  }
+
+  if (stillAmbiguous.length) {
+    try {
+      const filtered = await filterWithAI(stillAmbiguous, env);
+      const byId = new Map(filtered.map((it) => [it.id, it]));
+      for (let i = 0; i < touched.length; i++) {
+        const replacement = byId.get(touched[i]!.id);
+        if (replacement) touched[i] = replacement;
+      }
+      const decided = filtered.filter((it) => it.aiRelevant !== undefined).length;
+      console.log(`[wadifa] AI classified ${decided}/${stillAmbiguous.length} pending listings`);
+    } catch (error) {
+      console.warn('[wadifa] AI classification failed:', error);
+    }
+  }
+
+  console.log(`[wadifa] Advanced ${touched.length}/${attempts} attempted listings in ${t.total()}ms / ${subrequestsUsed()} subrequests`);
+  return touched;
+}
+
 export async function scrapeMatchedConcours(
   env: Env,
-  existingClassifications?: Map<string, StoredClassification>
+  existingClassifications?: Map<string, StoredClassification>,
+  options: { classify?: boolean } = {}
 ): Promise<MatchedConcours[]> {
   resetSubrequestBudget();
   const t = timer();
@@ -478,21 +597,6 @@ export async function scrapeMatchedConcours(
 
   const ruleClassified: MatchedConcours[] = [];
   const ambiguous: MatchedConcours[] = [];
-  const applyRuleDecision = (item: MatchedConcours, decision: Exclude<RuleDecision, { kind: 'ambiguous' }>) => {
-    item.aiRelevant = decision.kind === 'accept';
-    item.aiReason = decision.reason;
-    item.classificationSource = 'rules';
-    item.classificationModel = undefined;
-    item.classifiedAt = new Date().toISOString();
-    console.log(JSON.stringify({
-      event: 'classification-decision',
-      id: item.id,
-      relevant: item.aiRelevant,
-      source: 'rules',
-      evidence: decision.kind === 'accept' ? decision.evidence : '',
-      classifierVersion: CLASSIFIER_VERSION,
-    }));
-  };
 
   for (const item of toClassify) {
     const decision = classifyByRules(item);
@@ -506,35 +610,20 @@ export async function scrapeMatchedConcours(
   console.log(`[wadifa] Rules classified ${ruleClassified.length}; ${ambiguous.length} remain ambiguous`);
 
   // Enrich only ambiguous listings before asking AI. This keeps subrequests bounded.
+  // With classify:false the whole detail/AI pass is deferred to advanceStoredConcours,
+  // so the scrape cron persists rule verdicts instead of timing out before the merge.
   let detailFetches = 0;
-  let sourceContextFetches = 0;
   const detailedIds = new Set<string>();
-  for (const item of ambiguous) {
-    if (detailFetches >= 8) break;
-    detailFetches++;
-    try {
-      const detail = await fetchWadifaDetail(item.wadifaUrl);
-      detailedIds.add(item.id);
-      item.sourceUrl = detail.sourceUrl;
-      item.details = { ...item.details, ...detail.details };
-      if (detail.title) item.title = detail.title;
-      if (detail.depositDeadlineIso && !item.depositDeadlineIso) item.depositDeadlineIso = detail.depositDeadlineIso;
-      if (detail.concoursDateIso && !item.concoursDateIso) item.concoursDateIso = detail.concoursDateIso;
-
-      // Source/PDF context is only consumed by the AI filter; skip those fetches when it is disabled.
-      if (detail.sourceUrl && env.OPENROUTER_API_KEY && sourceContextFetches < 3) {
-        sourceContextFetches++;
-        try {
-          const sourceContext = await fetchSourceContext(detail.sourceUrl);
-          item.classificationContext = sourceContext.text;
-          item.classificationDocumentUrl = sourceContext.officialDocumentUrl;
-          item.classificationDocumentDataUrl = sourceContext.officialDocumentDataUrl;
-        } catch (error) {
-          console.warn(`[wadifa] source context fetch failed for ${detail.sourceUrl}:`, error instanceof Error ? error.message : error);
-        }
+  if (options.classify !== false) {
+    for (const item of ambiguous) {
+      if (detailFetches >= 8) break;
+      detailFetches++;
+      try {
+        await enrichFromDetail(item, env, detailFetches <= 3);
+        detailedIds.add(item.id);
+      } catch (error) {
+        console.warn(`[wadifa] ambiguous detail fetch failed for ${item.wadifaUrl}:`, error instanceof Error ? error.message : error);
       }
-    } catch (error) {
-      console.warn(`[wadifa] ambiguous detail fetch failed for ${item.wadifaUrl}:`, error instanceof Error ? error.message : error);
     }
   }
 
@@ -551,7 +640,11 @@ export async function scrapeMatchedConcours(
   }
 
   let aiFiltered = aiCandidates;
-  if (aiCandidates.length > 0) {
+  if (options.classify === false && aiCandidates.length > 0) {
+    // Persisted first, classified by the caller: a slow model must never hold
+    // back the merge, and these items keep their PDF/context for that pass.
+    console.log(`[wadifa] ${aiCandidates.length} ambiguous listings deferred to the classification pass`);
+  } else if (aiCandidates.length > 0) {
     try {
       aiFiltered = await filterWithAI(aiCandidates, env);
       const relevant = aiFiltered.filter(it => it.aiRelevant === true).length;
@@ -575,7 +668,8 @@ export async function scrapeMatchedConcours(
   const finalOut: MatchedConcours[] = [];
   let relevantDetailFetches = 0;
   for (const item of combined) {
-    if (item.aiRelevant === true && !detailedIds.has(item.id)) {
+    // Deferred runs leave the detail page to advanceStoredConcours.
+    if (options.classify !== false && item.aiRelevant === true && !detailedIds.has(item.id)) {
       if (relevantDetailFetches < 20) {
         relevantDetailFetches++;
         try {

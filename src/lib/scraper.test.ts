@@ -3,7 +3,7 @@ import * as cheerio from 'cheerio';
 
 import type { Env } from './config';
 import { loadAll, mergeConcours } from './concours-store';
-import { fetchWadifaDetail, listWadifaItems, normalizeDetailValue, normalizeDetails, parseListCard, type MatchedConcours } from './scraper';
+import { advanceStoredConcours, fetchWadifaDetail, listWadifaItems, normalizeDetailValue, normalizeDetails, parseListCard, type MatchedConcours } from './scraper';
 
 /** Serve one HTML body for every fetch made inside `run`. */
 async function withFetch(html: string, run: () => Promise<void>): Promise<void> {
@@ -264,4 +264,27 @@ test('reads detail values from the current wf-ov markup', async () => {
     expect(detail.details['Spécialités requises']).toBe('développement informatique');
     expect(detail.concoursDateIso).toBe('2026-11-14T00:00:00.000Z');
   });
+});
+
+test('drains only a bounded batch of pending listings per run', async () => {
+  const pending = (id: string): MatchedConcours => ({
+    id,
+    wadifaUrl: `https://www.wadifa-info.com/fr/${id}/`,
+    sourceUrl: null,
+    title: 'Ingénieur d’etat',
+    matchReason: '',
+    depositDeadlineIso: null,
+    concoursDateIso: null,
+    details: {},
+  });
+  const items = [pending('1'), pending('2')];
+
+  await withFetch('<h1>Développeur web</h1>', async () => {
+    const advanced = await advanceStoredConcours({} as Env, items, 1);
+    expect(advanced.length).toBe(1);
+    expect(advanced[0]!.aiRelevant).toBe(true);
+    expect(advanced[0]!.classificationSource).toBe('rules');
+  });
+
+  expect(items[1]!.aiRelevant).toBeUndefined();
 });

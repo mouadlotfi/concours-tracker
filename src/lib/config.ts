@@ -6,8 +6,10 @@ export const configDefaults = {
   // The listing accepts ?pageSize=100, which returns ~100 cards per page instead of 11.
   listPageSize: 100,
   userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36',
-  // With pageSize=100, 6 pages cover ~600 deadline-sorted listings, well beyond the ~358 open ones.
-  maxPages: 6,
+  // With pageSize=100, the listing is deadline-descending: 3 pages cover every
+  // open deadline (~210). More pages only add expired cards and CPU, and this
+  // Worker is capped at 2s of CPU per invocation.
+  maxPages: 3,
   maxFeedItems: 30,
   cacheSeconds: 3600,
   appBaseUrl: 'https://concours.mouadlotfi.com',

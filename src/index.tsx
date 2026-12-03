@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { configDefaults, getAppBaseUrl, mailEnabled, subscribersEnabled, turnstileEnabled } from './lib/config';
 import type { Env } from './lib/config';
 import { claimNotifications, loadAll, mergeAndPrune } from './lib/concours-store';
-import { scrapeMatchedConcours, isOpenDeadline } from './lib/scraper';
+import { scrapeMatchedConcours, advanceStoredConcours, isOpenDeadline } from './lib/scraper';
 import type { MatchedConcours } from './lib/scraper';
 import { buildRss, escapeXml } from './lib/rss';
 import { jsonLd, pageHead, SiteFooter } from './components/Document';
@@ -428,12 +428,17 @@ app.get('/api/refresh', async (c) => {
     const existingClassifications = reclassify ? new Map<string, StoredClassification>() : buildClassificationMap(stored);
     console.log(`[manual-refresh] Loaded ${stored.length} stored items (${existingClassifications.size} classified) in ${t.mark()}ms`);
 
-    const fresh = await scrapeMatchedConcours(c.env, existingClassifications);
+    const fresh = await scrapeMatchedConcours(c.env, existingClassifications, { classify: false });
 
     if (dryRun) {
-      const relevant = fresh.filter((item) => item.aiRelevant === true).length;
-      const rejected = fresh.filter((item) => item.aiRelevant === false).length;
-      const unclassified = fresh.filter((item) => item.aiRelevant === undefined).length;
+      // Bounded on purpose: the full detail/AI pass is drained by the hourly cron.
+      const advanced = new Map(
+        (await advanceStoredConcours(c.env, fresh)).map((item) => [item.id, item])
+      );
+      const results = fresh.map((item) => advanced.get(item.id) || item);
+      const relevant = results.filter((item) => item.aiRelevant === true).length;
+      const rejected = results.filter((item) => item.aiRelevant === false).length;
+      const unclassified = results.filter((item) => item.aiRelevant === undefined).length;
       console.log(JSON.stringify({
         event: 'manual-refresh-dry-run',
         scraped: fresh.length,
@@ -447,7 +452,7 @@ app.get('/api/refresh', async (c) => {
         dryRun: true,
         reclassified: reclassify,
         summary: { scraped: fresh.length, relevant, rejected, unclassified },
-        items: fresh.map((item) => ({
+        items: results.map((item) => ({
           id: item.id,
           title: item.title,
           relevant: item.aiRelevant ?? null,
@@ -458,7 +463,11 @@ app.get('/api/refresh', async (c) => {
       });
     }
 
-    const { newItems, all } = await mergeAndPrune(fresh, c.env, { reclassify });
+    const { newItems, all: merged } = await mergeAndPrune(fresh, c.env, { reclassify });
+    const advanced = await advanceStoredConcours(c.env, merged);
+    const all = advanced.length
+      ? (await mergeAndPrune(advanced, c.env, { reclassify: true })).all
+      : merged;
     console.log(`[manual-refresh] Scrape+merge done in ${t.mark()}ms: ${fresh.length} scraped, ${newItems.length} new, ${all.length} total`);
 
     const forceEmail = notificationsEnabled && c.req.query('force_email') === 'true';
@@ -836,42 +845,53 @@ export default {
   
   // Cloudflare Cron Trigger handler.
   // "0 */5 * * *" scrapes and merges; "0 * * * *" runs the notification pass.
-  async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext) {
-    ctx.waitUntil((async () => {
-      const t = timer();
-      const isScrapeRun = event.cron !== '0 * * * *';
-      console.log(`[cron] Triggered by "${event.cron}" (scrape=${isScrapeRun})`);
-      let stage = 'init';
-      let freshCount = 0;
-      let newCount = 0;
-      let notifiedCount = 0;
-      try {
-        let items: MatchedConcours[] | null = null;
+  // Awaited rather than passed to ctx.waitUntil: waitUntil only survives ~30s
+  // after the handler returns, and the scrape+AI pass takes minutes.
+  //
+  // Work is split so each invocation fits the ~2s CPU / 50-subrequest cap:
+  // the scrape tick only does list pages + rules + merge, and the detail/AI
+  // pass is drained a few listings per hourly tick.
+  async scheduled(event: ScheduledEvent, env: Env) {
+    const t = timer();
+    const isScrapeRun = event.cron !== '0 * * * *';
+    console.log(`[cron] Triggered by "${event.cron}" (scrape=${isScrapeRun})`);
+    let stage = 'init';
+    let freshCount = 0;
+    let newCount = 0;
+    let notifiedCount = 0;
+    try {
+      let items: MatchedConcours[] | null = null;
 
-        if (isScrapeRun) {
-          stage = 'loadAll';
-          const stored = await loadAll(env);
-          const existingClassifications = buildClassificationMap(stored);
-          console.log(`[cron] Loaded ${stored.length} stored items (${existingClassifications.size} classified) in ${t.mark()}ms`);
+      if (isScrapeRun) {
+        stage = 'loadAll';
+        const stored = await loadAll(env);
+        const existingClassifications = buildClassificationMap(stored);
+        console.log(`[cron] Loaded ${stored.length} stored items (${existingClassifications.size} classified) in ${t.mark()}ms`);
 
-          stage = 'scrape';
-          const fresh = await scrapeMatchedConcours(env, existingClassifications);
-          freshCount = fresh.length;
+        stage = 'scrape';
+        const fresh = await scrapeMatchedConcours(env, existingClassifications, { classify: false });
+        freshCount = fresh.length;
 
-          stage = 'merge';
-          const result = await mergeAndPrune(fresh, env);
-          items = result.all;
-          newCount = result.newItems.length;
-          console.log(`[cron] Scrape+merge done in ${t.mark()}ms: ${freshCount} scraped, ${newCount} new`);
-        }
-
-        stage = 'notify';
-        notifiedCount = await sendPendingNotifications(env, items ?? await loadAll(env), t);
-
-        console.log(`[cron] Done in ${t.total()}ms: ${freshCount} scraped, ${newCount} new, ${notifiedCount} notified`);
-      } catch (err) {
-        console.error(`[cron] refresh failed at stage "${stage}":`, err instanceof Error ? err.stack || err.message : err);
+        stage = 'merge';
+        const result = await mergeAndPrune(fresh, env);
+        items = result.all;
+        newCount = result.newItems.length;
+        console.log(`[cron] Scrape+merge done in ${t.mark()}ms: ${freshCount} scraped, ${newCount} new`);
       }
-    })());
+
+      stage = 'classify';
+      const advanced = await advanceStoredConcours(env, items ?? await loadAll(env));
+      if (advanced.length) {
+        items = (await mergeAndPrune(advanced, env, { reclassify: true })).all;
+        console.log(`[cron] Stored ${advanced.length} classification updates in ${t.mark()}ms`);
+      }
+
+      stage = 'notify';
+      notifiedCount = await sendPendingNotifications(env, items ?? await loadAll(env), t);
+
+      console.log(`[cron] Done in ${t.total()}ms: ${freshCount} scraped, ${newCount} new, ${notifiedCount} notified`);
+    } catch (err) {
+      console.error(`[cron] refresh failed at stage "${stage}":`, err instanceof Error ? err.stack || err.message : err);
+    }
   }
 };
