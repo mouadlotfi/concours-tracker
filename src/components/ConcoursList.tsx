@@ -76,16 +76,14 @@ function renderItem(it: MatchedConcours, pinned = false) {
         </div>
 
         <div class="itemLinks">
-          ${it.sourceUrl ? html`
-            <a
-              class="linkBtn"
-              href="${it.sourceUrl}"
-              target="_blank"
-              rel="noreferrer noopener"
-            >
-              Lien du concours
-            </a>
-          ` : ''}
+          <a
+            class="linkBtn"
+            href="${it.sourceUrl || it.wadifaUrl}"
+            target="_blank"
+            rel="noreferrer noopener"
+          >
+            Lien du concours
+          </a>
         </div>
       </div>
 
