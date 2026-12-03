@@ -45,27 +45,6 @@ const OpenRouterResponseSchema = z.object({
 
 const AI_BATCH_SIZE = 8;
 
-/** Group items into requests; document-bearing items travel alone because PDFs are inlined. */
-function batchForAi(items: MatchedConcours[]): MatchedConcours[][] {
-  const batches: MatchedConcours[][] = [];
-  let batch: MatchedConcours[] = [];
-  for (const item of items) {
-    if (item.classificationDocumentDataUrl) {
-      if (batch.length) batches.push(batch);
-      batch = [];
-      batches.push([item]);
-      continue;
-    }
-    batch.push(item);
-    if (batch.length >= AI_BATCH_SIZE) {
-      batches.push(batch);
-      batch = [];
-    }
-  }
-  if (batch.length) batches.push(batch);
-  return batches;
-}
-
 export async function filterWithAI(
   items: MatchedConcours[],
   env: Env
@@ -78,8 +57,8 @@ export async function filterWithAI(
   if (items.length === 0) return items;
 
   const classified: MatchedConcours[] = [];
-  for (const batch of batchForAi(items)) {
-    classified.push(...await filterBatchWithAI(batch, env));
+  for (let index = 0; index < items.length; index += AI_BATCH_SIZE) {
+    classified.push(...await filterBatchWithAI(items.slice(index, index + AI_BATCH_SIZE), env));
   }
   return classified;
 }

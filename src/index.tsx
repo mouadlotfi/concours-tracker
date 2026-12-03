@@ -428,17 +428,12 @@ app.get('/api/refresh', async (c) => {
     const existingClassifications = reclassify ? new Map<string, StoredClassification>() : buildClassificationMap(stored);
     console.log(`[manual-refresh] Loaded ${stored.length} stored items (${existingClassifications.size} classified) in ${t.mark()}ms`);
 
-    const fresh = await scrapeMatchedConcours(c.env, existingClassifications, { classify: false });
+    const fresh = await scrapeMatchedConcours(c.env, existingClassifications);
 
     if (dryRun) {
-      // Bounded on purpose: the full detail/AI pass is drained by the hourly cron.
-      const advanced = new Map(
-        (await advanceStoredConcours(c.env, fresh)).map((item) => [item.id, item])
-      );
-      const results = fresh.map((item) => advanced.get(item.id) || item);
-      const relevant = results.filter((item) => item.aiRelevant === true).length;
-      const rejected = results.filter((item) => item.aiRelevant === false).length;
-      const unclassified = results.filter((item) => item.aiRelevant === undefined).length;
+      const relevant = fresh.filter((item) => item.aiRelevant === true).length;
+      const rejected = fresh.filter((item) => item.aiRelevant === false).length;
+      const unclassified = fresh.filter((item) => item.aiRelevant === undefined).length;
       console.log(JSON.stringify({
         event: 'manual-refresh-dry-run',
         scraped: fresh.length,
@@ -452,7 +447,7 @@ app.get('/api/refresh', async (c) => {
         dryRun: true,
         reclassified: reclassify,
         summary: { scraped: fresh.length, relevant, rejected, unclassified },
-        items: results.map((item) => ({
+        items: fresh.map((item) => ({
           id: item.id,
           title: item.title,
           relevant: item.aiRelevant ?? null,
@@ -845,12 +840,9 @@ export default {
   
   // Cloudflare Cron Trigger handler.
   // "0 */5 * * *" scrapes and merges; "0 * * * *" runs the notification pass.
-  // Awaited rather than passed to ctx.waitUntil: waitUntil only survives ~30s
-  // after the handler returns, and the scrape+AI pass takes minutes.
-  //
-  // Work is split so each invocation fits the ~2s CPU / 50-subrequest cap:
-  // the scrape tick only does list pages + rules + merge, and the detail/AI
-  // pass is drained a few listings per hourly tick.
+  // Awaited, not ctx.waitUntil: waitUntil only survives ~30s, and the work split
+  // below (scrape tick = list + rules + merge, hourly tick = detail/AI drain)
+  // keeps each invocation inside the ~2s CPU / 50-subrequest cap.
   async scheduled(event: ScheduledEvent, env: Env) {
     const t = timer();
     const isScrapeRun = event.cron !== '0 * * * *';
@@ -869,7 +861,7 @@ export default {
         console.log(`[cron] Loaded ${stored.length} stored items (${existingClassifications.size} classified) in ${t.mark()}ms`);
 
         stage = 'scrape';
-        const fresh = await scrapeMatchedConcours(env, existingClassifications, { classify: false });
+        const fresh = await scrapeMatchedConcours(env, existingClassifications);
         freshCount = fresh.length;
 
         stage = 'merge';

@@ -271,7 +271,7 @@ test('drains only a bounded batch of pending listings per run', async () => {
     id,
     wadifaUrl: `https://www.wadifa-info.com/fr/${id}/`,
     sourceUrl: null,
-    title: 'Ingénieur d’etat',
+    title: 'Ingénieur',
     matchReason: '',
     depositDeadlineIso: null,
     concoursDateIso: null,
