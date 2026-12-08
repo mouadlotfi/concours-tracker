@@ -1,9 +1,8 @@
 import { expect, test } from 'bun:test';
-import * as cheerio from 'cheerio';
 
 import type { Env } from './config';
 import { loadAll, mergeConcours } from './concours-store';
-import { advanceStoredConcours, fetchWadifaDetail, listWadifaItems, normalizeDetailValue, normalizeDetails, parseListCard, type MatchedConcours } from './scraper';
+import { advanceStoredConcours, fetchWadifaDetail, mapApiConcours, normalizeDetailValue, normalizeDetails, type MatchedConcours } from './scraper';
 
 /** Serve one HTML body for every fetch made inside `run`. */
 async function withFetch(html: string, run: () => Promise<void>): Promise<void> {
@@ -95,68 +94,8 @@ test('drops the "Aucun poste" placeholder instead of showing zero openings', () 
   expect(normalizeDetails({ Postes: '3 postes' })).toEqual({ Postes: '3 postes' });
 });
 
-test('reads the current nested card markup (title link inside the card)', () => {
-  const $ = cheerio.load(`
-    <div class="job-listing">
-      <img class="wf-emp-logo" alt="Ministère de l'Intérieur">
-      <h3 class="job-listing-title"><a class="wf-card-link" href="/fr/176907/x">Techniciens 3ème grade informatique</a>
-        <span class="wf-fresh-new">Nouveau</span></h3>
-      <ul class="job-listing-footer">
-        <li> 7 postes</li>
-        <li><a class="diplomas">Licence</a></li>
-        <li><a class="speciliteList">développement informatique</a></li>
-        <li><time class="wf-datechip wf-datechip-orange" title="Date limite : 19/11/2026">15 jours</time></li>
-        <li><span class="wf-datechip wf-datechip-green">Concours : 28/11/2026</span></li>
-      </ul>
-    </div>
-  `);
-  const parsed = parseListCard($('.job-listing'));
 
-  expect(parsed.title).toBe('Techniciens 3ème grade informatique');
-  expect(parsed.administration).toBe("Ministère de l'Intérieur");
-  expect(parsed.posts).toBe('7 postes');
-  expect(parsed.diplomas).toBe('Licence');
-  expect(parsed.specialties).toBe('développement informatique');
-  expect(parsed.depositDeadlineIso).toBe('2026-11-19T23:59:59.999Z');
-  expect(parsed.concoursDateIso).toBe('2026-11-28T00:00:00.000Z');
-});
 
-test('reads the red deadline chip used once the deadline closes in', () => {
-  const $ = cheerio.load(`
-    <div class="job-listing">
-      <h3 class="job-listing-title"><a href="/fr/146601/x">Responsable supervision</a></h3>
-      <li><time class="wf-datechip wf-datechip-red" datetime="2026-11-09" title="Date limite : 09/11/2026">5 jours restants</time></li>
-    </div>
-  `);
-
-  expect(parseListCard($('.job-listing')).depositDeadlineIso).toBe('2026-11-09T23:59:59.999Z');
-});
-
-test('skips site-wide promo links that appear before the card for the same listing', async () => {
-  const originalFetch = globalThis.fetch;
-  const firstPage = `
-    <div class="wf-cbar"><a href="/fr/176892/promo?utm_source=site">8 360 postes de professeurs Voir →</a></div>
-    <div class="job-listing">
-      <img class="wf-emp-logo" alt="Ministère de l'Education Nationale">
-      <h3 class="job-listing-title"><a class="wf-card-link" href="/fr/176892/real">8360 Professeur du collégial</a></h3>
-      <ul class="job-listing-footer">
-        <li>8360 postes</li>
-        <li><time class="wf-datechip wf-datechip-orange" title="Date limite : 19/11/2026">15 jours restants</time></li>
-      </ul>
-    </div>
-  `;
-  globalThis.fetch = (async () => new Response(firstPage)) as typeof fetch;
-  try {
-    const items = await listWadifaItems();
-    expect(items).toHaveLength(1);
-    expect(items[0].title).toBe('8360 Professeur du collégial');
-    expect(items[0].administration).toBe("Ministère de l'Education Nationale");
-    expect(items[0].posts).toBe('8360 postes');
-    expect(items[0].depositDeadlineIso).toBe('2026-11-19T23:59:59.999Z');
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
 
 test('reads the current detail markup (wf-ov values and dates table)', async () => {
   const originalFetch = globalThis.fetch;
@@ -196,29 +135,12 @@ test('ignores the 0-post placeholder in detail titles', async () => {
   }
 });
 
-test('reads current Wadifa cards and does not erase stored fields', () => {
-  const $ = cheerio.load(`
-    <a class="job-listing">
-      <img class="wf-emp-logo" alt="Ministère des Affaires étrangères">
-      <h3 class="job-listing-title">Ingénieur d'etat <span class="wf-fresh-new">Nouveau</span></h3>
-      <li><i class="icon-material-outline-group"></i> 16 postes</li>
-      <span class="diplomas">Diplôme d Ingénieur d État</span>
-      <span class="speciliteList">développement informatique</span>
-      <span class="wf-datechip-orange" title="Date limite : 10/08/2026">7 jours</span>
-      <span class="wf-datechip-green" title="Date du concours">27/09/2026</span>
-    </a>
-  `);
-  const parsed = parseListCard($('a'));
-
-  expect(parsed.administration).toBe('Ministère des Affaires étrangères');
-  expect(parsed.depositDeadlineIso).toBe('2026-08-10T23:59:59.999Z');
-  expect(parsed.concoursDateIso).toBe('2026-09-27T00:00:00.000Z');
-
+test('does not erase stored fields when merging', () => {
   const base: MatchedConcours = {
     id: '95377',
     wadifaUrl: 'https://www.wadifa-info.com/fr/95377/Ministère-des-Affaires-étrangères-concours-de-recrutement',
     sourceUrl: null,
-    title: parsed.title,
+    title: "Ingénieur d'etat",
     matchReason: '',
     depositDeadlineIso: null,
     concoursDateIso: null,
@@ -230,27 +152,6 @@ test('reads current Wadifa cards and does not erase stored fields', () => {
   expect(merged.depositDeadlineIso).toBe('2026-08-10T23:59:59.999Z');
 });
 
-test('reads the current card markup, where the link wraps only the title', async () => {
-  await withFetch(`
-    <div class="job-listing">
-      <img class="wf-emp-logo" alt="Ministère de l'Intérieur">
-      <h3 class="job-listing-title">
-        <a class="wf-card-link" href="/fr/136528/Province-concours">Province : concours 1 Technicien</a>
-        <span class="wf-fresh-new">Nouveau</span>
-      </h3>
-      <li><a class="diplomas wf-tag" href="/diplome">Diplôme de Technicien</a></li>
-      <li><a class="speciliteList wf-tag" href="/specialite">développement informatique</a></li>
-      <time class="wf-datechip wf-datechip-orange" title="Date limite : 08/11/2026">16 jours</time>
-      <span class="wf-datechip wf-datechip-green" title="Date du concours">14/11/2026</span>
-    </div>
-  `, async () => {
-    const [item] = await listWadifaItems();
-    expect(item.id).toBe('136528');
-    expect(item.administration).toBe("Ministère de l'Intérieur");
-    expect(item.specialties).toBe('développement informatique');
-    expect(item.depositDeadlineIso).toBe('2026-11-08T23:59:59.999Z');
-  });
-});
 
 test('reads detail values from the current wf-ov markup', async () => {
   await withFetch(`
@@ -264,6 +165,45 @@ test('reads detail values from the current wf-ov markup', async () => {
     expect(detail.details['Spécialités requises']).toBe('développement informatique');
     expect(detail.concoursDateIso).toBe('2026-11-14T00:00:00.000Z');
   });
+});
+
+test('maps a wadifa API item to the classifier shape', () => {
+  const mapped = mapApiConcours({
+    id: 188248,
+    grade: 'Technicien de 3ème grade',
+    employer: 'Préfecture de Marrakech - LOUDAYA',
+    posts: 3,
+    deadline: '2026-12-18',
+    exam_date: '2027-01-24',
+    url: 'https://www.wadifa-info.com/fr/188248/Technicien',
+    official_notice: 'https://www.emploi-public.ma/fr/concours/details/06ba',
+    specialties: ['génie civil', 'développement informatique'],
+    diplomas: ['Diplôme de Technicien Spécialisé'],
+    published: '2026-12-02',
+    region: 'Marrakech-Safi',
+    city: 'Marrakech',
+    salary_min: 5795,
+    salary_max: 5795,
+    salary_estimated: false,
+    recruitment_type: 'Recrutement régulier',
+    electronic: true,
+  });
+
+  expect(mapped.id).toBe('188248');
+  expect(mapped.title).toBe('Préfecture de Marrakech - LOUDAYA : concours de recrutement 3 Technicien de 3ème grade');
+  expect(mapped.administration).toBe('Préfecture de Marrakech - LOUDAYA');
+  expect(mapped.posts).toBe('3');
+  expect(mapped.specialties).toBe('génie civil développement informatique');
+  expect(mapped.diplomas).toBe('Diplôme de Technicien Spécialisé');
+  expect(mapped.deadlineText).toBe('18/12/2026');
+  expect(mapped.depositDeadlineIso).toBe('2026-12-18T23:59:59.999Z');
+  expect(mapped.concoursDateIso).toBe('2027-01-24T00:00:00.000Z');
+  expect(mapped.sourceUrl).toBe('https://www.emploi-public.ma/fr/concours/details/06ba');
+  expect(mapped.region).toBe('Marrakech-Safi');
+  expect(mapped.publishedText).toBe('02/12/2026');
+  expect(mapped.salary).toBe('5795 DH');
+  expect(mapped.recruitmentType).toBe('Recrutement régulier');
+  expect(mapped.deposit).toBe('Électronique');
 });
 
 test('drains only a bounded batch of pending listings per run', async () => {

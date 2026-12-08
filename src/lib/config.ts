@@ -1,14 +1,8 @@
 // Config defaults that don't depend on secrets
 export const configDefaults = {
   baseUrl: 'https://www.wadifa-info.com',
-  listPath: '/fr/concours-emplois-publics-maroc',
   listSortBy: 4,
-  // The listing accepts ?pageSize=100, which returns ~100 cards per page instead of 11.
-  listPageSize: 100,
   userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36',
-  // With pageSize=100 the listing is newest-first: 3 pages cover every open deadline
-  // (~210). More pages only add expired cards and CPU, and this Worker has a 2s CPU cap.
-  maxPages: 3,
   maxFeedItems: 30,
   cacheSeconds: 3600,
   appBaseUrl: 'https://concours.mouadlotfi.com',

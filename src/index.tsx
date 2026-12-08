@@ -499,7 +499,6 @@ app.get('/api/refresh', async (c) => {
   }
 });
 
-
 const Schema = z.object({
   email: z.string().trim().email(),
   turnstileToken: z.string().min(1, 'Captcha token required'),

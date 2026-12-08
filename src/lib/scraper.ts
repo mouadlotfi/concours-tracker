@@ -19,6 +19,7 @@ import type { RuleDecision, StoredClassification, ClassificationSource } from '.
 export type WadifaListItem = {
   id: string;
   wadifaUrl: string;
+  sourceUrl: string | null;
   title: string;
   administration: string;
   posts: string;
@@ -28,6 +29,11 @@ export type WadifaListItem = {
   concoursDateText: string | null;
   depositDeadlineIso: string | null;
   concoursDateIso: string | null;
+  region: string;
+  publishedText: string | null;
+  salary: string;
+  recruitmentType: string;
+  deposit: string;
 };
 
 export type WadifaDetail = {
@@ -216,117 +222,99 @@ async function fetchSourceContext(sourceUrl: string): Promise<SourceContext> {
 
 
 
-function parseListCardText(raw: string): Omit<WadifaListItem, 'id' | 'wadifaUrl'> {
-  // The anchor text is a flattened concatenation. We rely on stable French labels.
-  const text = raw.replace(/\s+/g, ' ').trim();
+type WadifaApiConcours = {
+  id: number;
+  grade: string;
+  employer: string | null;
+  posts: number | null;
+  deadline: string | null;
+  exam_date?: string | null;
+  published?: string | null;
+  url: string;
+  official_notice: string | null;
+  specialties?: string[];
+  diplomas?: string[];
+  region?: string;
+  city?: string;
+  salary_min?: number | null;
+  salary_max?: number | null;
+  salary_estimated?: boolean;
+  recruitment_type?: string;
+  electronic?: boolean | null;
+};
 
-  const title = (text.match(/^(.*?)\s+Administration\s+qui\s+recrute\s*:/i)?.[1] || '').trim();
-  const administration =
-    (text.match(/Administration\s+qui\s+recrute\s*:\s*(.*?)\s+Nombre\s+de\s+postes\s*:/i)?.[1] || '').trim();
-  const posts = (text.match(/Nombre\s+de\s+postes\s*:\s*(.*?)\s+Dipl[oô]mes\s+requis\s*:/i)?.[1] || '').trim();
-
-  let diplomas =
-    (text.match(/Dipl[oô]mes\s+requis\s*:\s*(.*?)\s+Sp[eé]cialit[eé]s\s+requises\s*:/i)?.[1] || '').trim();
-  let specialties =
-    (text.match(/Sp[eé]cialit[eé]s\s+requises\s*:\s*(.*?)\s+Il\s+y\s+a\s+/i)?.[1] || '').trim();
-
-  if (!diplomas) {
-    diplomas = (text.match(/Dipl[oô]mes\s+requis\s*:\s*(.*?)\s+Il\s+y\s+a\s+/i)?.[1] || '').trim();
-  }
-  if (!specialties) {
-    specialties = (text.match(/Sp[eé]cialit[eé]s\s+requises\s*:\s*(.*?)(?:\s+Il\s+y\s+a\s+|$)/i)?.[1] || '').trim();
-  }
-
-  const datePair = text.match(/(\d{2}\/\d{2}\/\d{4})\s+(\d{2}\/\d{2}\/\d{4})/);
-  const deadlineText = datePair?.[1] || null;
-  const concoursDateText = datePair?.[2] || null;
-  const depositDeadlineIso = deadlineText ? endOfDayIsoUtc(deadlineText) : null;
-  const concoursDateIso = concoursDateText ? parseDdMmYyyyToIsoUtc(concoursDateText) : null;
-
-  return {
-    title: title || text.slice(0, 120),
-    administration,
-    posts,
-    diplomas,
-    specialties,
-    deadlineText,
-    concoursDateText,
-    depositDeadlineIso,
-    concoursDateIso,
-  };
+function isoDateToDdMmYyyy(value: string | null | undefined): string | null {
+  const m = (value || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  return m ? `${m[3]}/${m[2]}/${m[1]}` : null;
 }
 
-export function parseListCard(card: cheerio.Cheerio<AnyNode>): Omit<WadifaListItem, 'id' | 'wadifaUrl'> {
-  const parsed = parseListCardText(decodeEntities(card.text() || ''));
-  const titleNode = card.find('.job-listing-title').clone();
-  titleNode.find('.wf-fresh-new').remove();
+/** Same headline the old HTML cards used: "<employer> : concours de recrutement <posts> <grade>". */
+function apiTitle(item: WadifaApiConcours): string {
+  if (!item.employer) return item.grade;
+  const posts = item.posts ? `${item.posts} ` : '';
+  return `${item.employer} : concours de recrutement ${posts}${item.grade}`;
+}
 
-  // The chip is orange far out and red when close, so match its label; class*= also covers the older orange-only markup.
-  const deadlineText = card.find('[class*="wf-datechip"][title*="Date limite"]').attr('title')?.match(/(\d{2}\/\d{2}\/\d{4})/)?.[1]
-    || parsed.deadlineText;
-  const concoursDateText = card.find('.wf-datechip-green').text().match(/(\d{2}\/\d{2}\/\d{4})/)?.[1]
-    || parsed.concoursDateText;
+function apiSalary(item: WadifaApiConcours): string {
+  const min = item.salary_min;
+  const max = item.salary_max;
+  if (!min && !max) return '';
+  const value = min && max && min !== max ? `${min} - ${max} DH` : `${min ?? max} DH`;
+  return item.salary_estimated ? `${value} (estimé)` : value;
+}
 
+/** Map one item from the free wadifa JSON API to the shape the classifier uses. */
+export function mapApiConcours(item: WadifaApiConcours): WadifaListItem {
+  const deadlineText = isoDateToDdMmYyyy(item.deadline);
+  const concoursDateText = isoDateToDdMmYyyy(item.exam_date);
   return {
-    ...parsed,
-    title: titleNode.text().replace(/\s+/g, ' ').trim() || parsed.title,
-    administration: (card.find('.wf-emp-logo').attr('alt') || '').trim() || parsed.administration,
-    posts: card.find('li').filter((_, el) => /postes?/i.test(card.find(el).text())).first().text().replace(/\s+/g, ' ').trim()
-      || parsed.posts,
-    diplomas: card.find('.diplomas').map((_, el) => card.find(el).text().trim()).get().filter(Boolean).join(' ') || parsed.diplomas,
-    specialties: card.find('.speciliteList').map((_, el) => card.find(el).text().trim()).get().filter(Boolean).join(' ') || parsed.specialties,
+    id: String(item.id),
+    wadifaUrl: item.url,
+    sourceUrl: item.official_notice || null,
+    title: apiTitle(item),
+    administration: item.employer || '',
+    posts: item.posts == null ? '' : String(item.posts),
+    diplomas: (item.diplomas || []).join(' '),
+    specialties: (item.specialties || []).join(' '),
     deadlineText,
     concoursDateText,
     depositDeadlineIso: deadlineText ? endOfDayIsoUtc(deadlineText) : null,
     concoursDateIso: concoursDateText ? parseDdMmYyyyToIsoUtc(concoursDateText) : null,
+    region: item.region || item.city || '',
+    publishedText: isoDateToDdMmYyyy(item.published),
+    salary: apiSalary(item),
+    recruitmentType: item.recruitment_type || '',
+    deposit: item.electronic === true ? 'Électronique' : item.electronic === false ? 'Papier' : '',
   };
 }
 
+/** Free public API (https://www.wadifa-info.com/developpeurs): ~6 requests per run instead of ~300 HTML pages. */
 export async function listWadifaItems(): Promise<WadifaListItem[]> {
   const items: WadifaListItem[] = [];
   const seen = new Set<string>();
 
-  for (let page = 1; page <= Math.max(1, configDefaults.maxPages); page++) {
-    const u = new URL(absUrl(configDefaults.listPath));
-    if (page > 1) u.searchParams.set('pageNumber', String(page));
-    if (configDefaults.listSortBy) u.searchParams.set('sortBy', String(configDefaults.listSortBy));
-    u.searchParams.set('pageSize', String(configDefaults.listPageSize));
+  for (let page = 1; page <= 20; page++) {
+    const u = new URL(absUrl('/api/v1/concours/search'));
+    u.searchParams.set('size', '50');
+    u.searchParams.set('page', String(page));
+    u.searchParams.set('sort', String(configDefaults.listSortBy));
+    u.searchParams.set('lang', 'fr');
 
-    let html: string;
-    try {
-      html = await fetchHtml(u.toString());
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      // A dead first page breaks the whole run; later pages may fail harmlessly.
-      if (page === 1) throw new Error(`wadifa list page 1 fetch failed: ${message}`);
-      console.warn(`[wadifa] list page ${page} fetch failed, stopping pagination:`, message);
-      break;
+    const res = await fetchResource(u.toString(), 'application/json');
+    const data = await res.json() as { items?: WadifaApiConcours[]; total?: number };
+    const batch = Array.isArray(data.items) ? data.items : [];
+    if (!batch.length) break;
+
+    for (const item of batch) {
+      const mapped = mapApiConcours(item);
+      if (seen.has(mapped.id)) continue;
+      seen.add(mapped.id);
+      items.push(mapped);
     }
-    const $ = cheerio.load(html);
-
-    // The title link only wraps the title, so the whole card carries the fields.
-    $('.job-listing').each((_, el) => {
-      const card = $(el);
-      const href = (card.find(".job-listing-title a[href*='/fr/']").attr('href')
-        || card.find("a[href*='/fr/']").attr('href')
-        || '').trim();
-      const id = href.match(/\/fr\/(\d{4,6})\//)?.[1];
-      if (!id) return;
-
-      const wadifaUrl = absUrl(`/fr/${id}/`);
-      if (seen.has(wadifaUrl)) return;
-      seen.add(wadifaUrl);
-
-      const parsed = parseListCard(card);
-
-      items.push({
-        id,
-        wadifaUrl,
-        ...parsed,
-      });
-    });
+    if (items.length >= (data.total || 0)) break;
   }
 
+  console.log(`[wadifa] API returned ${items.length} open listings`);
   return items;
 }
 
@@ -487,14 +475,21 @@ export async function advanceStoredConcours(
   let contextFetches = 0;
 
   for (const item of candidates) {
-    // PDFs are inlined up to 3MB each, so only pending listings get the context.
-    const withContext = item.aiRelevant === undefined && contextFetches < 2;
-    if (withContext) contextFetches++;
-    try {
-      await enrichFromDetail(item, env, withContext);
-    } catch (error) {
-      console.warn(`[wadifa] detail fetch failed for ${item.wadifaUrl}:`, error instanceof Error ? error.message : error);
-      continue;
+    // API-sourced rows already carry the detail fields; only legacy card-only
+    // rows need the HTML detail page (and its 403-prone fetches).
+    const alreadyDetailed = Boolean(
+      item.details['Date limite de dépôt des candidatures'] || item.details['Date du concours']
+    );
+    if (!alreadyDetailed) {
+      // PDFs are inlined up to 3MB each, so only pending listings get the context.
+      const withContext = item.aiRelevant === undefined && contextFetches < 2;
+      if (withContext) contextFetches++;
+      try {
+        await enrichFromDetail(item, env, withContext);
+      } catch (error) {
+        console.warn(`[wadifa] detail fetch failed for ${item.wadifaUrl}:`, error instanceof Error ? error.message : error);
+        continue;
+      }
     }
     touched.push(item);
 
@@ -539,7 +534,7 @@ export async function scrapeMatchedConcours(
   const out: MatchedConcours[] = matched.map((it) => ({
     id: it.id,
     wadifaUrl: it.wadifaUrl,
-    sourceUrl: null,
+    sourceUrl: it.sourceUrl,
     title: it.title,
     matchReason: 'Sent directly to AI',
     depositDeadlineIso: it.depositDeadlineIso,
@@ -548,7 +543,14 @@ export async function scrapeMatchedConcours(
       'Administration qui recrute': it.administration,
       'Spécialités requises': it.specialties || '',
       'Postes': it.posts || '',
-      'Diplômes': it.diplomas || ''
+      'Diplômes': it.diplomas || '',
+      'Date limite de dépôt des candidatures': it.deadlineText || '',
+      'Date du concours': it.concoursDateText || '',
+      'Date de publication': it.publishedText || '',
+      'Région': it.region,
+      'Salaire': it.salary,
+      'Type de recrutement': it.recruitmentType,
+      'Dépôt': it.deposit,
     },
   }));
 

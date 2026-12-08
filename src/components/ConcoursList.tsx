@@ -36,6 +36,18 @@ export function selectPinnedItems(items: MatchedConcours[], now: Date): MatchedC
     .sort((a, b) => a.depositDeadlineIso!.localeCompare(b.depositDeadlineIso!));
 }
 
+const DETAIL_FIELDS: string[] = [
+  'Date du concours',
+  'Date de publication',
+  'Postes',
+  'Diplômes',
+  'Spécialités requises',
+  'Région',
+  'Salaire',
+  'Type de recrutement',
+  'Dépôt',
+];
+
 function renderItem(it: MatchedConcours, pinned = false) {
   const levels = diplomaLevels(it.details['Diplômes'] || it.details['Diplômes requis']);
   return html`
@@ -90,15 +102,12 @@ function renderItem(it: MatchedConcours, pinned = false) {
       <details class="details">
         <summary class="summary">Détails du concours</summary>
         <div class="detailsGrid">
-          ${Object.entries(it.details || {})
-            .filter(([k, v]) => k && v)
-            .slice(0, 20)
-            .map(([k, v]) => html`
-              <div class="detailRow">
-                <div class="detailK">${k}</div>
-                <div class="detailV">${v}</div>
-              </div>
-            `)}
+          ${DETAIL_FIELDS.map((k) => html`
+            <div class="detailRow">
+              <div class="detailK">${k}</div>
+              <div class="detailV">${it.details[k] || 'n/a'}</div>
+            </div>
+          `)}
         </div>
       </details>
     </article>
