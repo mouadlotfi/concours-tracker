@@ -137,7 +137,7 @@ app.get('/', async (c) => {
     <html lang="fr">
       <head>
         ${pageHead({
-          title: `Concours informatique Maroc : offres dev web ${now.getUTCFullYear()}`,
+          title: `Concours développement informatique au Maroc : offres dev web ${now.getUTCFullYear()}`,
           description: 'Concours publics au Maroc pour développeurs : dates limites, diplômes requis et administrations qui recrutent. Mis à jour toutes les 5 heures.',
           path: '/',
           baseUrl,
@@ -154,7 +154,7 @@ app.get('/', async (c) => {
         <main class="container">
           <header class="hero">
             <h1 class="title">
-              Concours informatique au Maroc
+              Concours développement informatique
               <img class="titleFlag" src="/morocco-flag.svg" alt="Drapeau du Maroc" width="900" height="600">
             </h1>
           </header>

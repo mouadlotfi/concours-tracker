@@ -24,7 +24,7 @@ export function pageHead(input: PageHeadInput) {
     <meta property="og:image" content="${base}/og.png">
     <meta property="og:image:width" content="1200">
     <meta property="og:image:height" content="630">
-    <meta property="og:image:alt" content="Concours informatique au Maroc : offres dev web">
+    <meta property="og:image:alt" content="Concours développement informatique : offres dev web">
     <meta property="og:site_name" content="Concours Tracker">
     <meta property="og:locale" content="fr_FR">
     <meta name="twitter:card" content="summary_large_image">
